@@ -1,0 +1,6 @@
+{
+  "name": "Sterling Group Overseas",
+  "description": "International B2B wholesale trade platform, dynamic product catalog, and PrestaShop-inspired back-office for Sterling Group Overseas.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
