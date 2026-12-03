@@ -5,7 +5,6 @@ import {
   Heart,
   Home,
   Languages,
-  Lock,
   Mail,
   Menu,
   Package,
@@ -83,13 +82,6 @@ export function PublicHeader() {
     navigate(path);
   };
 
-  const handleAdminClick = (e: React.MouseEvent) => {
-    if (!e.metaKey && !e.ctrlKey && !e.shiftKey && e.button === 0) {
-      e.preventDefault();
-      handleNavClick('/admin');
-    }
-  };
-
   const handleSelectLanguage = (code: (typeof SUPPORTED_LANGUAGES)[number]['code']) => {
     setLanguage(code);
     setLangMenuOpen(false);
@@ -98,7 +90,7 @@ export function PublicHeader() {
 
   return (
     <header className="sticky top-0 z-40 shadow-xs">
-      {/* Slim Top Utility Strip (Maritime Navy + Gold Accents + Language Selector + Admin) */}
+      {/* Slim Top Utility Strip (Maritime Navy + Gold Accents + Language Selector) */}
       <div className="bg-[#081B33] text-slate-200 border-b border-white/10">
         <div className="max-w-[1380px] mx-auto px-3 sm:px-6 h-10 flex items-center justify-between gap-3 text-[11px] sm:text-xs">
           <div className="flex items-center gap-4 sm:gap-6 min-w-0 overflow-hidden">
@@ -201,15 +193,6 @@ export function PublicHeader() {
                 </div>
               )}
             </div>
-
-            <a
-              href="/admin"
-              onClick={handleAdminClick}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded bg-white/10 hover:bg-[#CFA355] hover:text-[#081B33] text-white font-semibold transition-colors whitespace-nowrap shrink-0"
-            >
-              <Lock className="w-3 h-3 text-[#CFA355]" aria-hidden="true" />
-              <span>{t.adminLabel}</span>
-            </a>
           </div>
         </div>
       </div>
@@ -348,14 +331,6 @@ export function PublicHeader() {
                 </a>
               );
             })}
-            <a
-              href="/admin"
-              onClick={handleAdminClick}
-              className="mt-1 px-3 py-2.5 rounded-lg bg-[#081B33] text-white text-sm font-semibold min-h-[44px] flex items-center justify-center gap-2"
-            >
-              <Lock className="w-4 h-4 text-[#CFA355]" aria-hidden="true" />
-              <span>{t.adminBackOfficeLabel}</span>
-            </a>
           </nav>
         </div>
       )}
