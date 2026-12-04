@@ -2,7 +2,6 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import express from 'express';
-import { createServer as createViteServer } from 'vite';
 import {
   authenticateAdmin,
   claimFirstRunAdmin,
@@ -835,6 +834,7 @@ async function startServer(): Promise<void> {
   // VITE / STATIC SPA SERVING
   // ==========================================
   if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
