@@ -1,4 +1,4 @@
-import { Edit3, FolderTree, Plus, Trash2 } from 'lucide-react';
+import { CheckCircle2, Edit3, FolderTree, Plus, Trash2, X } from 'lucide-react';
 import React, { useState } from 'react';
 import { AdminLayout } from '../../components/admin/AdminLayout';
 import { MediaPickerModal } from '../../components/admin/MediaPickerModal';
@@ -7,7 +7,7 @@ import { useApp } from '../../context/AppContext';
 import type { Category } from '../../types/catalog';
 
 export function AdminCategories() {
-  const { adminData, adminToken, refreshAdminData, refreshCatalog } = useApp();
+  const { adminData, adminToken, refreshAdminData, refreshCatalog, adminNotice, setAdminNotice, broadcastCatalogSync } = useApp();
 
   const [editing, setEditing] = useState<Category | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
@@ -60,10 +60,12 @@ export function AdminCategories() {
         },
         body: JSON.stringify({ name, description, imageUrl }),
       });
-      const json = (await res.json()) as { error?: string };
+      const json = (await res.json()) as { error?: string; category?: { name?: string } };
       if (!res.ok) throw new Error(json.error || 'Failed to save category.');
-      setModalOpen(false);
       await Promise.all([refreshAdminData(), refreshCatalog()]);
+      broadcastCatalogSync();
+      setModalOpen(false);
+      setAdminNotice(`Category "${json.category?.name || name}" saved to database.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to save category.');
     } finally {
@@ -82,6 +84,8 @@ export function AdminCategories() {
       const json = (await res.json()) as { error?: string };
       if (!res.ok) throw new Error(json.error || 'Unable to delete category.');
       await Promise.all([refreshAdminData(), refreshCatalog()]);
+      broadcastCatalogSync();
+      setAdminNotice(`Category "${cat.name}" deleted from database.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to delete category.');
     }
@@ -119,6 +123,23 @@ export function AdminCategories() {
           Categories assigned to active products are protected against accidental deletion.
         </div>
       </div>
+
+      {adminNotice && (
+        <div className="p-3.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs font-medium text-emerald-800 flex items-center justify-between gap-3">
+          <span className="inline-flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" aria-hidden="true" />
+            <span>{adminNotice}</span>
+          </span>
+          <button
+            type="button"
+            aria-label="Dismiss notice"
+            onClick={() => setAdminNotice(null)}
+            className="text-emerald-700 hover:text-emerald-950 p-1"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {error && (
         <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs font-medium text-red-700">

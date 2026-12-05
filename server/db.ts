@@ -1,5 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import { Pool } from 'pg';
 import type { B2BInquiry, Brand, Category, MediaAsset, Product } from '../src/types/catalog';
 
 export interface AdminCredentialRecord {
@@ -9,6 +10,7 @@ export interface AdminCredentialRecord {
 }
 
 export interface DatabaseSchema {
+  seedInitialized?: boolean;
   nextProductId: number;
   adminCredential: AdminCredentialRecord | null;
   categories: Category[];
@@ -18,9 +20,30 @@ export interface DatabaseSchema {
   inquiries: B2BInquiry[];
 }
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-const DB_PATH = path.resolve(DATA_DIR, 'sgo-database.json');
-export const UPLOADS_DIR = path.resolve(process.cwd(), 'public', 'uploads');
+export type StorageBackend = 'postgres' | 'disk' | 'local';
+
+export interface StorageStatus {
+  backend: StorageBackend;
+  persistent: boolean;
+}
+
+const DEFAULT_LOCAL_DATA_DIR = path.resolve(process.cwd(), 'data');
+const DEFAULT_LOCAL_DB_PATH = path.resolve(DEFAULT_LOCAL_DATA_DIR, 'sgo-database.json');
+const DEFAULT_LOCAL_UPLOADS_DIR = path.resolve(process.cwd(), 'public', 'uploads');
+
+function resolveCustomDataDir(): string | null {
+  const raw = process.env.SGO_DATA_DIR?.trim() || process.env.DATA_DIR?.trim() || '';
+  return raw ? path.resolve(raw) : null;
+}
+
+const CUSTOM_DATA_DIR = resolveCustomDataDir();
+export const DATA_DIR = CUSTOM_DATA_DIR || DEFAULT_LOCAL_DATA_DIR;
+export const DB_PATH = path.resolve(DATA_DIR, 'sgo-database.json');
+export const UPLOADS_DIR = CUSTOM_DATA_DIR
+  ? path.resolve(DATA_DIR, 'uploads')
+  : DEFAULT_LOCAL_UPLOADS_DIR;
+
+const DATABASE_URL = process.env.DATABASE_URL?.trim() || '';
 
 const SEED_NOW = '2026-11-21T09:00:00.000Z';
 
@@ -423,6 +446,7 @@ function createSeedDatabase(): DatabaseSchema {
   ];
 
   return {
+    seedInitialized: true,
     nextProductId: 1009,
     adminCredential: null,
     categories,
@@ -433,39 +457,368 @@ function createSeedDatabase(): DatabaseSchema {
   };
 }
 
-let cachedDb: DatabaseSchema | null = null;
+function normalizeSchema(raw: unknown): DatabaseSchema {
+  if (!raw || typeof raw !== 'object') {
+    throw new Error('Database payload is invalid.');
+  }
+  const obj = raw as Partial<DatabaseSchema>;
+  const products = Array.isArray(obj.products) ? obj.products : [];
+  const maxProductId = products.reduce(
+    (max, item) => (typeof item?.id === 'number' && item.id > max ? item.id : max),
+    1000,
+  );
+  return {
+    seedInitialized: true,
+    nextProductId:
+      typeof obj.nextProductId === 'number' && obj.nextProductId > maxProductId
+        ? obj.nextProductId
+        : maxProductId + 1,
+    adminCredential: obj.adminCredential ?? null,
+    categories: Array.isArray(obj.categories) ? obj.categories : [],
+    brands: Array.isArray(obj.brands) ? obj.brands : [],
+    products,
+    media: Array.isArray(obj.media) ? obj.media : [],
+    inquiries: Array.isArray(obj.inquiries) ? obj.inquiries : [],
+  };
+}
+
+let pgPool: Pool | null = null;
+let initPromise: Promise<void> | null = null;
+let writeQueue: Promise<void> = Promise.resolve();
+
+function getStorageStatusInternal(): StorageStatus {
+  if (DATABASE_URL) {
+    return { backend: 'postgres', persistent: true };
+  }
+  if (CUSTOM_DATA_DIR) {
+    return { backend: 'disk', persistent: true };
+  }
+  return { backend: 'local', persistent: false };
+}
+
+export function getStorageStatus(): StorageStatus {
+  return getStorageStatusInternal();
+}
+
+function createPgPool(): Pool {
+  const isLocalHost =
+    /\/\/[^/]*@(localhost|127\.0\.0\.1)(:|\/)/i.test(DATABASE_URL) ||
+    /sslmode=disable/i.test(DATABASE_URL);
+  return new Pool({
+    connectionString: DATABASE_URL,
+    ssl: isLocalHost ? false : { rejectUnauthorized: false },
+    max: 5,
+  });
+}
 
 export function ensureDirectories(): void {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 }
 
-export function loadDatabase(): DatabaseSchema {
-  if (cachedDb) {
-    return cachedDb;
+function readExistingLocalSeedFile(): DatabaseSchema | null {
+  const candidates = [DB_PATH, DEFAULT_LOCAL_DB_PATH];
+  for (const candidate of candidates) {
+    if (!fs.existsSync(candidate)) continue;
+    try {
+      const raw = fs.readFileSync(candidate, 'utf8');
+      return normalizeSchema(JSON.parse(raw));
+    } catch {
+      // Ignore unreadable candidate file and continue
+    }
   }
+  return null;
+}
+
+function writeLocalAtomic(db: DatabaseSchema): void {
   ensureDirectories();
-  if (!fs.existsSync(DB_PATH)) {
-    cachedDb = createSeedDatabase();
-    saveDatabase(cachedDb);
-    return cachedDb;
+  const payload = normalizeSchema(db);
+  const tmpPath = `${DB_PATH}.${process.pid}.${Date.now()}.tmp`;
+  fs.writeFileSync(tmpPath, JSON.stringify(payload, null, 2), 'utf8');
+  fs.renameSync(tmpPath, DB_PATH);
+}
+
+async function initPostgresDatabase(): Promise<void> {
+  if (!pgPool) {
+    pgPool = createPgPool();
   }
-  try {
-    const raw = fs.readFileSync(DB_PATH, 'utf8');
-    const parsed = JSON.parse(raw) as DatabaseSchema;
-    cachedDb = parsed;
-    return cachedDb;
-  } catch {
-    cachedDb = createSeedDatabase();
-    saveDatabase(cachedDb);
-    return cachedDb;
+  await pgPool.query(`
+    CREATE TABLE IF NOT EXISTS sgo_state (
+      id TEXT PRIMARY KEY,
+      payload JSONB NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+  await pgPool.query(`
+    CREATE TABLE IF NOT EXISTS sgo_media_files (
+      filename TEXT PRIMARY KEY,
+      mime_type TEXT NOT NULL,
+      data BYTEA NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+  `);
+
+  const existing = await pgPool.query<{ payload: unknown }>(
+    'SELECT payload FROM sgo_state WHERE id = $1',
+    ['main'],
+  );
+
+  // Only seed on true first boot when sgo_state has no 'main' row.
+  // Respects every future edit and deletion (even an empty catalog).
+  if (existing.rows.length === 0) {
+    const initial = readExistingLocalSeedFile() || createSeedDatabase();
+    await pgPool.query(
+      `INSERT INTO sgo_state (id, payload, updated_at)
+       VALUES ($1, $2::jsonb, NOW())
+       ON CONFLICT (id) DO NOTHING`,
+      ['main', JSON.stringify(initial)],
+    );
+  }
+
+  // Migrate any bundled local uploads once if missing in PostgreSQL
+  const uploadDirs = Array.from(new Set([UPLOADS_DIR, DEFAULT_LOCAL_UPLOADS_DIR]));
+  for (const dir of uploadDirs) {
+    if (!fs.existsSync(dir)) continue;
+    const files = fs.readdirSync(dir);
+    for (const file of files) {
+      const fullPath = path.join(dir, file);
+      if (!fs.statSync(fullPath).isFile()) continue;
+      const ext = path.extname(file).toLowerCase();
+      const mime =
+        ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
+      const buf = fs.readFileSync(fullPath);
+      await pgPool.query(
+        `INSERT INTO sgo_media_files (filename, mime_type, data)
+         VALUES ($1, $2, $3)
+         ON CONFLICT (filename) DO NOTHING`,
+        [file, mime, buf],
+      );
+    }
   }
 }
 
-export function saveDatabase(db: DatabaseSchema): void {
+function initLocalDiskDatabase(): void {
   ensureDirectories();
-  const tmpPath = `${DB_PATH}.${process.pid}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(db, null, 2), 'utf8');
-  fs.renameSync(tmpPath, DB_PATH);
-  cachedDb = db;
+  if (!fs.existsSync(DB_PATH)) {
+    const initial =
+      CUSTOM_DATA_DIR && fs.existsSync(DEFAULT_LOCAL_DB_PATH)
+        ? readExistingLocalSeedFile() || createSeedDatabase()
+        : createSeedDatabase();
+    writeLocalAtomic(initial);
+  }
+}
+
+export async function initDatabase(): Promise<void> {
+  if (!initPromise) {
+    initPromise = (async () => {
+      if (DATABASE_URL) {
+        await initPostgresDatabase();
+      } else {
+        initLocalDiskDatabase();
+      }
+    })().catch((err) => {
+      initPromise = null;
+      throw err;
+    });
+  }
+  await initPromise;
+}
+
+export async function loadDatabase(): Promise<DatabaseSchema> {
+  await initDatabase();
+
+  if (DATABASE_URL && pgPool) {
+    const res = await pgPool.query<{ payload: unknown }>(
+      'SELECT payload FROM sgo_state WHERE id = $1',
+      ['main'],
+    );
+    if (res.rows.length === 0) {
+      throw new Error('Persistent database state record is missing.');
+    }
+    return normalizeSchema(res.rows[0].payload);
+  }
+
+  const raw = fs.readFileSync(DB_PATH, 'utf8');
+  return normalizeSchema(JSON.parse(raw));
+}
+
+export async function saveDatabase(db: DatabaseSchema): Promise<void> {
+  await initDatabase();
+  const normalized = normalizeSchema(db);
+
+  if (DATABASE_URL && pgPool) {
+    await pgPool.query(
+      `INSERT INTO sgo_state (id, payload, updated_at)
+       VALUES ($1, $2::jsonb, NOW())
+       ON CONFLICT (id)
+       DO UPDATE SET payload = EXCLUDED.payload, updated_at = NOW()`,
+      ['main', JSON.stringify(normalized)],
+    );
+    return;
+  }
+
+  writeLocalAtomic(normalized);
+}
+
+/**
+ * Serializes read -> mutate -> save operations so concurrent admin edits/deletions
+ * never overwrite each other and HTTP handlers only confirm after durable persistence.
+ */
+export async function mutateDatabase<T>(
+  mutator: (db: DatabaseSchema) => Promise<T> | T,
+): Promise<T> {
+  let result!: T;
+  const run = async () => {
+    const db = await loadDatabase();
+    result = await mutator(db);
+    await saveDatabase(db);
+  };
+  const next = writeQueue.then(run, run);
+  writeQueue = next.catch(() => undefined);
+  await next;
+  return result;
+}
+
+export async function saveUploadedMediaFile(
+  filename: string,
+  mimeType: string,
+  buffer: Buffer,
+): Promise<void> {
+  await initDatabase();
+  const safeName = path.basename(filename);
+
+  if (DATABASE_URL && pgPool) {
+    await pgPool.query(
+      `INSERT INTO sgo_media_files (filename, mime_type, data)
+       VALUES ($1, $2, $3)
+       ON CONFLICT (filename)
+       DO UPDATE SET mime_type = EXCLUDED.mime_type, data = EXCLUDED.data`,
+      [safeName, mimeType, buffer],
+    );
+  }
+
+  try {
+    ensureDirectories();
+    const resolvedPath = path.resolve(UPLOADS_DIR, safeName);
+    if (resolvedPath.startsWith(UPLOADS_DIR + path.sep)) {
+      fs.writeFileSync(resolvedPath, buffer);
+    }
+  } catch {
+    // When PostgreSQL is active, local disk cache write failure is non-fatal
+    if (!DATABASE_URL) {
+      throw new Error('Unable to save uploaded media to disk.');
+    }
+  }
+}
+
+export async function getUploadedMediaFile(
+  filename: string,
+): Promise<{ mimeType: string; data: Buffer } | null> {
+  const safeName = path.basename(filename);
+  const candidateDirs = Array.from(new Set([UPLOADS_DIR, DEFAULT_LOCAL_UPLOADS_DIR]));
+  for (const dir of candidateDirs) {
+    const resolved = path.resolve(dir, safeName);
+    if (resolved.startsWith(dir + path.sep) && fs.existsSync(resolved)) {
+      const ext = path.extname(safeName).toLowerCase();
+      const mimeType =
+        ext === '.png' ? 'image/png' : ext === '.webp' ? 'image/webp' : 'image/jpeg';
+      return { mimeType, data: fs.readFileSync(resolved) };
+    }
+  }
+
+  if (DATABASE_URL && pgPool) {
+    await initDatabase();
+    const res = await pgPool.query<{ mime_type: string; data: Buffer }>(
+      'SELECT mime_type, data FROM sgo_media_files WHERE filename = $1',
+      [safeName],
+    );
+    if (res.rows.length > 0) {
+      return {
+        mimeType: res.rows[0].mime_type,
+        data: Buffer.from(res.rows[0].data),
+      };
+    }
+  }
+
+  return null;
+}
+
+export async function deleteUploadedMediaFile(filename: string): Promise<void> {
+  const safeName = path.basename(filename);
+
+  if (DATABASE_URL && pgPool) {
+    await initDatabase();
+    await pgPool.query('DELETE FROM sgo_media_files WHERE filename = $1', [safeName]);
+  }
+
+  const candidateDirs = Array.from(new Set([UPLOADS_DIR, DEFAULT_LOCAL_UPLOADS_DIR]));
+  for (const dir of candidateDirs) {
+    const resolved = path.resolve(dir, safeName);
+    if (resolved.startsWith(dir + path.sep) && fs.existsSync(resolved)) {
+      fs.unlinkSync(resolved);
+    }
+  }
+}
+
+export interface CatalogBackupPayload {
+  version: number;
+  exportedAt: string;
+  nextProductId: number;
+  categories: Category[];
+  brands: Brand[];
+  products: Product[];
+  media: MediaAsset[];
+}
+
+export async function exportCatalogBackup(): Promise<CatalogBackupPayload> {
+  const db = await loadDatabase();
+  return {
+    version: 1,
+    exportedAt: new Date().toISOString(),
+    nextProductId: db.nextProductId,
+    categories: db.categories,
+    brands: db.brands,
+    products: db.products,
+    media: db.media,
+  };
+}
+
+export async function importCatalogBackup(raw: unknown): Promise<{
+  productsCount: number;
+  categoriesCount: number;
+  brandsCount: number;
+}> {
+  if (!raw || typeof raw !== 'object') {
+    throw new Error('Invalid backup JSON payload.');
+  }
+  const obj = raw as Record<string, unknown>;
+  if (!Array.isArray(obj.products) || !Array.isArray(obj.categories) || !Array.isArray(obj.brands)) {
+    throw new Error('Backup JSON must include categories, brands, and products arrays.');
+  }
+
+  const incomingCategories = obj.categories as Category[];
+  const incomingBrands = obj.brands as Brand[];
+  const incomingProducts = obj.products as Product[];
+  const incomingMedia = Array.isArray(obj.media) ? (obj.media as MediaAsset[]) : null;
+
+  return mutateDatabase((db) => {
+    db.categories = incomingCategories;
+    db.brands = incomingBrands;
+    db.products = incomingProducts;
+    if (incomingMedia) {
+      db.media = incomingMedia;
+    }
+    const maxId = incomingProducts.reduce(
+      (max, item) => (typeof item?.id === 'number' && item.id > max ? item.id : max),
+      1000,
+    );
+    const providedNext = typeof obj.nextProductId === 'number' ? obj.nextProductId : maxId + 1;
+    db.nextProductId = Math.max(providedNext, maxId + 1);
+    db.seedInitialized = true;
+    return {
+      productsCount: db.products.length,
+      categoriesCount: db.categories.length,
+      brandsCount: db.brands.length,
+    };
+  });
 }

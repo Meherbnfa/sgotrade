@@ -26,11 +26,11 @@ function getEnvCredentials(): { username: string; password: string } | null {
   return null;
 }
 
-export function getAdminAuthStatus(): AdminAuthStatus {
+export async function getAdminAuthStatus(): Promise<AdminAuthStatus> {
   if (getEnvCredentials()) {
     return { needsSetup: false, mode: 'env' };
   }
-  const db = loadDatabase();
+  const db = await loadDatabase();
   if (db.adminCredential && db.adminCredential.passwordHash) {
     return { needsSetup: false, mode: 'claimed' };
   }
@@ -111,8 +111,8 @@ export function revokeAdminToken(token: string): void {
   }
 }
 
-export function claimFirstRunAdmin(username: string, password: string): string {
-  const status = getAdminAuthStatus();
+export async function claimFirstRunAdmin(username: string, password: string): Promise<string> {
+  const status = await getAdminAuthStatus();
   if (!status.needsSetup) {
     throw new Error('Administrator account has already been configured.');
   }
@@ -123,17 +123,18 @@ export function claimFirstRunAdmin(username: string, password: string): string {
   if (password.length < 8 || password.length > 128) {
     throw new Error('Administrator password must be at least 8 characters.');
   }
-  const db = loadDatabase();
-  db.adminCredential = {
-    username: cleanUser,
-    passwordHash: hashPasswordScrypt(password),
-    claimedAt: new Date().toISOString(),
-  };
-  saveDatabase(db);
+  const { mutateDatabase } = await import('./db');
+  await mutateDatabase((db) => {
+    db.adminCredential = {
+      username: cleanUser,
+      passwordHash: hashPasswordScrypt(password),
+      claimedAt: new Date().toISOString(),
+    };
+  });
   return issueAdminToken(cleanUser);
 }
 
-export function authenticateAdmin(username: string, password: string): string | null {
+export async function authenticateAdmin(username: string, password: string): Promise<string | null> {
   const cleanUser = username.trim();
   const envCreds = getEnvCredentials();
   if (envCreds) {
@@ -146,7 +147,7 @@ export function authenticateAdmin(username: string, password: string): string | 
     return null;
   }
 
-  const db = loadDatabase();
+  const db = await loadDatabase();
   if (!db.adminCredential) {
     return null;
   }

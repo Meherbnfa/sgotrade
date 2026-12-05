@@ -60,10 +60,13 @@ interface AppContextValue {
   setAdminSession: (token: string, username: string) => void;
   logoutAdmin: () => Promise<void>;
 
-  // Back-office overview data
+  // Back-office overview data & verified save notices
   adminData: AdminOverviewData | null;
   loadingAdmin: boolean;
   refreshAdminData: (overrideToken?: string) => Promise<void>;
+  adminNotice: string | null;
+  setAdminNotice: (notice: string | null) => void;
+  broadcastCatalogSync: () => void;
 }
 
 const emptyCatalog: PublicCatalogResponse = {
@@ -119,6 +122,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
 
   const [adminData, setAdminData] = useState<AdminOverviewData | null>(null);
   const [loadingAdmin, setLoadingAdmin] = useState<boolean>(false);
+  const [adminNotice, setAdminNotice] = useState<string | null>(null);
 
   const navigate = useCallback((to: string) => {
     const targetUrl = new URL(to, window.location.origin);
@@ -224,6 +228,8 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         if (res.ok) {
           const data = (await res.json()) as AdminOverviewData;
           setAdminData(data);
+        } else {
+          throw new Error('Failed to refresh dashboard catalog.');
         }
       } finally {
         setLoadingAdmin(false);
@@ -231,6 +237,18 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     },
     [adminToken],
   );
+
+  const broadcastCatalogSync = useCallback(() => {
+    if (typeof BroadcastChannel !== 'undefined') {
+      try {
+        const ch = new BroadcastChannel('sgo-catalog-sync');
+        ch.postMessage({ updatedAt: Date.now() });
+        ch.close();
+      } catch {
+        // Ignore BroadcastChannel unavailability
+      }
+    }
+  }, []);
 
   const setAdminSession = useCallback(
     (token: string, username: string) => {
@@ -323,6 +341,9 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
         adminData,
         loadingAdmin,
         refreshAdminData,
+        adminNotice,
+        setAdminNotice,
+        broadcastCatalogSync,
       }}
     >
       {children}

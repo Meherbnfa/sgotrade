@@ -26,7 +26,15 @@ function renderBarcodeBars(seedValue: string): { x: number; w: number }[] {
 }
 
 export function AdminProductForm({ productId }: AdminProductFormProps) {
-  const { adminData, adminToken, navigate, refreshAdminData, refreshCatalog } = useApp();
+  const {
+    adminData,
+    adminToken,
+    navigate,
+    refreshAdminData,
+    refreshCatalog,
+    setAdminNotice,
+    broadcastCatalogSync,
+  } = useApp();
   const isEditing = typeof productId === 'number' && !Number.isNaN(productId);
   const existingProduct = isEditing
     ? adminData?.products.find((p) => p.id === productId)
@@ -157,12 +165,18 @@ export function AdminProductForm({ productId }: AdminProductFormProps) {
         body: JSON.stringify(payload),
       });
 
-      const json = (await res.json()) as { error?: string };
+      const json = (await res.json()) as { error?: string; product?: { name?: string } };
       if (!res.ok) {
         throw new Error(json.error || 'Failed to save product.');
       }
 
       await Promise.all([refreshAdminData(), refreshCatalog()]);
+      broadcastCatalogSync();
+      setAdminNotice(
+        isEditing
+          ? `Changes saved to database for "${json.product?.name || name}".`
+          : `Product "${json.product?.name || name}" created and saved to database.`,
+      );
       navigate('/admin/products');
     } catch (err) {
       setFormError(err instanceof Error ? err.message : 'Unable to save product.');

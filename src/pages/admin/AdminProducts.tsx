@@ -1,4 +1,5 @@
 import {
+  CheckCircle2,
   CheckSquare,
   Download,
   Edit3,
@@ -9,8 +10,10 @@ import {
   Search,
   Star,
   Trash2,
+  Upload,
+  X,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AdminLayout } from '../../components/admin/AdminLayout';
 import { SafeImage } from '../../components/common/SafeImage';
 import { useApp } from '../../context/AppContext';
@@ -25,6 +28,9 @@ export function AdminProducts() {
     searchParams,
     refreshAdminData,
     refreshCatalog,
+    adminNotice,
+    setAdminNotice,
+    broadcastCatalogSync,
   } = useApp();
 
   const [search, setSearch] = useState(searchParams.get('q') || '');
@@ -33,9 +39,12 @@ export function AdminProducts() {
   const [statusFilter, setStatusFilter] = useState<'all' | 'published' | 'hidden'>('all');
   const [selectedIds, setSelectedIds] = useState<number[]>([]);
   const [deleteTarget, setDeleteTarget] = useState<Product | null>(null);
+  const [deleting, setDeleting] = useState(false);
   const [previewTarget, setPreviewTarget] = useState<Product | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [busyId, setBusyId] = useState<number | null>(null);
+  const [restoringBackup, setRestoringBackup] = useState(false);
+  const backupInputRef = useRef<HTMLInputElement | null>(null);
 
   useEffect(() => {
     const qParam = searchParams.get('q');
@@ -100,6 +109,71 @@ export function AdminProducts() {
     URL.revokeObjectURL(url);
   };
 
+  const handleDownloadBackup = async () => {
+    if (!adminToken) return;
+    setActionError(null);
+    try {
+      const res = await fetch('/api/admin/backup', {
+        headers: { Authorization: `Bearer ${adminToken}` },
+        cache: 'no-store',
+      });
+      if (!res.ok) {
+        const json = (await res.json()) as { error?: string };
+        throw new Error(json.error || 'Failed to export catalog backup.');
+      }
+      const data = await res.json();
+      const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `sgo-catalog-backup-${new Date().toISOString().slice(0, 10)}.json`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+      setAdminNotice('Catalog JSON backup exported successfully.');
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to export backup.');
+    }
+  };
+
+  const handleRestoreBackup = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file || !adminToken) return;
+    setActionError(null);
+    setRestoringBackup(true);
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as unknown;
+      const res = await fetch('/api/admin/backup', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${adminToken}`,
+        },
+        body: JSON.stringify(parsed),
+      });
+      const json = (await res.json()) as {
+        error?: string;
+        productsCount?: number;
+        categoriesCount?: number;
+      };
+      if (!res.ok) {
+        throw new Error(json.error || 'Failed to restore catalog backup.');
+      }
+      await Promise.all([refreshAdminData(), refreshCatalog()]);
+      broadcastCatalogSync();
+      setAdminNotice(
+        `Catalog backup restored and saved (${json.productsCount ?? 0} products, ${json.categoriesCount ?? 0} categories).`,
+      );
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : 'Unable to restore backup JSON.');
+    } finally {
+      setRestoringBackup(false);
+    }
+  };
+
   const handleTogglePatch = async (
     product: Product,
     patch: { status?: 'published' | 'hidden'; featured?: boolean },
@@ -121,6 +195,8 @@ export function AdminProducts() {
         throw new Error(json.error || 'Failed to update product.');
       }
       await Promise.all([refreshAdminData(), refreshCatalog()]);
+      broadcastCatalogSync();
+      setAdminNotice(`Saved changes for "${product.name}".`);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Unable to update product.');
     } finally {
@@ -144,18 +220,24 @@ export function AdminProducts() {
         const json = (await res.json()) as { error?: string };
         throw new Error(json.error || 'Bulk update failed.');
       }
+      const count = selectedIds.length;
       setSelectedIds([]);
       await Promise.all([refreshAdminData(), refreshCatalog()]);
+      broadcastCatalogSync();
+      setAdminNotice(`Saved visibility status (${status}) for ${count} product(s).`);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Bulk action failed.');
     }
   };
 
   const confirmDelete = async () => {
-    if (!adminToken || !deleteTarget) return;
+    if (!adminToken || !deleteTarget || deleting) return;
     setActionError(null);
+    setDeleting(true);
+    const targetName = deleteTarget.name;
+    const targetId = deleteTarget.id;
     try {
-      const res = await fetch(`/api/admin/products/${deleteTarget.id}`, {
+      const res = await fetch(`/api/admin/products/${targetId}`, {
         method: 'DELETE',
         headers: { Authorization: `Bearer ${adminToken}` },
       });
@@ -164,10 +246,14 @@ export function AdminProducts() {
         throw new Error(json.error || 'Failed to delete product.');
       }
       setDeleteTarget(null);
-      setSelectedIds((prev) => prev.filter((id) => id !== deleteTarget.id));
+      setSelectedIds((prev) => prev.filter((id) => id !== targetId));
       await Promise.all([refreshAdminData(), refreshCatalog()]);
+      broadcastCatalogSync();
+      setAdminNotice(`Deleted "${targetName}" and saved changes to database.`);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : 'Unable to delete product.');
+    } finally {
+      setDeleting(false);
     }
   };
 
@@ -177,11 +263,37 @@ export function AdminProducts() {
       title="Products"
       subtitle="Manage your product catalog and storefront synchronization"
       headerAction={
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void handleDownloadBackup()}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-[#EAE2D3] bg-white text-xs font-semibold text-[#0B2240] hover:border-[#0B2240] transition-colors whitespace-nowrap"
+          >
+            <Download className="w-3.5 h-3.5 text-[#A67C35]" aria-hidden="true" />
+            <span>Backup JSON</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={restoringBackup}
+            onClick={() => backupInputRef.current?.click()}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-[#EAE2D3] bg-white text-xs font-semibold text-[#0B2240] hover:border-[#0B2240] disabled:opacity-50 transition-colors whitespace-nowrap"
+          >
+            <Upload className="w-3.5 h-3.5 text-[#A67C35]" aria-hidden="true" />
+            <span>{restoringBackup ? 'Restoring...' : 'Restore JSON'}</span>
+          </button>
+          <input
+            ref={backupInputRef}
+            type="file"
+            accept="application/json,.json"
+            onChange={handleRestoreBackup}
+            className="sr-only"
+          />
+
           <button
             type="button"
             onClick={handleExportCsv}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[#EAE2D3] bg-white text-xs font-semibold text-[#0B2240] hover:border-[#0B2240] transition-colors whitespace-nowrap"
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-[#EAE2D3] bg-white text-xs font-semibold text-[#0B2240] hover:border-[#0B2240] transition-colors whitespace-nowrap"
           >
             <Download className="w-3.5 h-3.5 text-[#A67C35]" aria-hidden="true" />
             <span>Export CSV</span>
@@ -245,6 +357,23 @@ export function AdminProducts() {
           </div>
         </div>
       </div>
+
+      {adminNotice && (
+        <div className="p-3.5 rounded-lg bg-emerald-50 border border-emerald-200 text-xs font-medium text-emerald-800 flex items-center justify-between gap-3">
+          <span className="inline-flex items-center gap-2">
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" aria-hidden="true" />
+            <span>{adminNotice}</span>
+          </span>
+          <button
+            type="button"
+            aria-label="Dismiss notice"
+            onClick={() => setAdminNotice(null)}
+            className="text-emerald-700 hover:text-emerald-950 p-1"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {actionError && (
         <div className="p-3 rounded-lg bg-red-50 border border-red-200 text-xs font-medium text-red-700">
@@ -521,17 +650,19 @@ export function AdminProducts() {
             <div className="flex justify-end gap-3 pt-2">
               <button
                 type="button"
+                disabled={deleting}
                 onClick={() => setDeleteTarget(null)}
-                className="px-4 py-2 rounded-lg border border-[#EAE2D3] bg-white text-xs font-semibold text-slate-700"
+                className="px-4 py-2 rounded-lg border border-[#EAE2D3] bg-white text-xs font-semibold text-slate-700 disabled:opacity-50"
               >
                 Cancel
               </button>
               <button
                 type="button"
+                disabled={deleting}
                 onClick={() => void confirmDelete()}
-                className="px-4 py-2 rounded-lg bg-red-600 text-white text-xs font-semibold hover:bg-red-700"
+                className="px-4 py-2 rounded-lg bg-red-600 text-white text-xs font-semibold hover:bg-red-700 disabled:opacity-50"
               >
-                Delete Product
+                {deleting ? 'Deleting...' : 'Delete Product'}
               </button>
             </div>
           </div>
